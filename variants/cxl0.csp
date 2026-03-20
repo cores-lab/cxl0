@@ -1,0 +1,285 @@
+datatype MID = M0 | M1 
+datatype LOC = X0 | X1 
+datatype VAL = BOT | D0 | D1
+
+LOC_MID_map = (| X0 => M0, X1 => M1 |)
+
+NVM = { M0 }
+
+-- Atomic blocks
+
+channel lock, unlock
+
+Synchronizer :: () -> Proc
+Synchronizer() =
+  lock -> unlock -> Synchronizer()
+
+-- Cache model
+
+channel ReadC : MID . LOC . VAL
+channel WriteC : MID . LOC . VAL
+
+CacheHandler :: (MID, LOC, VAL) -> Proc
+CacheHandler(m,x,v) = 
+    ReadC!m!x!v -> CacheHandler(m,x,v)
+    []
+    WriteC!m!x?v' -> CacheHandler(m,x,v')
+
+Caches() = ||| m : MID @ ||| x : LOC @ CacheHandler(m,x,BOT)
+
+InvalidateAll_Helper(x,{}) = SKIP
+InvalidateAll_Helper(x,M) = 
+  [] m : M @ WriteC!m!x!BOT -> InvalidateAll_Helper(x, diff(M,{m}))
+InvalidateAll(x) = InvalidateAll_Helper(x,MID)
+
+NotInCache_Helper(x,{}) = SKIP
+NotInCache_Helper(x,M) = 
+  [] m : M @ ReadC!m!x!BOT -> NotInCache_Helper(x, diff(M,{m}))
+NotInCache(x) = NotInCache_Helper(x,MID)
+
+NotthingInCache_Helper({}) = SKIP
+NotthingInCache_Helper(X) = 
+  [] x : X @ NotInCache(x) ; NotthingInCache_Helper(diff(X,{x}))
+NotthingInCache() = NotthingInCache_Helper(LOC)
+
+CrashC_Helper(m,{}) = SKIP
+CrashC_Helper(m,X) = [] x : X @ ((if (mapLookup(LOC_MID_map,x)==m) then (WriteC!m!x!BOT -> SKIP) else SKIP); CrashC_Helper(m, diff(X,{x})))
+CrashC(m) = CrashC_Helper(m,LOC)
+
+InvalidateAllMachineLocs_Helper(m,{}) = SKIP
+InvalidateAllMachineLocs_Helper(m,X) = 
+  [] x : X @ (if (mapLookup(LOC_MID_map,x)==m) then (InvalidateAll(x)) else SKIP) ; InvalidateAllMachineLocs_Helper(m, diff(X,{x}))
+InvalidateAllMachineLocs(m) = InvalidateAllMachineLocs_Helper(m,LOC)
+
+
+-- Mem model
+
+channel ReadM : MID . LOC . VAL
+channel WriteM : MID . LOC . VAL
+
+MemHandler :: (MID, LOC, VAL) -> Proc
+MemHandler(m,x,v) = 
+    ReadM!m!x!v -> MemHandler(m,x,v)
+    []
+    WriteM!m!x?v' -> MemHandler(m,x,v')
+
+Mems() = ||| m : MID @ ||| x : LOC @ MemHandler(m,x,D0)
+
+CrashM_Helper(m,X) = [] x : diff(LOC,X) @ WriteC!m!x!D0 -> CrashM_Helper(m, union(X,{x}))
+CrashM(m) = CrashM_Helper(m,{ })
+
+-- Model
+
+channel LStore : MID . LOC . VAL
+channel RStore : MID . LOC . VAL
+channel MStore : MID . LOC . VAL
+channel Crash : MID
+channel Load : MID . LOC . VAL
+channel LFlush : MID . LOC
+channel RFlush : MID . LOC
+channel GPF : MID
+
+DoLStore :: (MID, LOC, VAL) -> Proc
+DoLStore(m,x,v) = 
+  lock ->  
+  InvalidateAll(x) ;
+  (WriteC.m.x.v -> 
+  LStore.m.x.v -> 
+  unlock -> 
+  SKIP)
+
+DoRStore :: (MID, LOC, VAL) -> Proc
+DoRStore(m,x,v) = 
+  lock -> 
+  let m' = mapLookup(LOC_MID_map,x) within
+  InvalidateAll(x) ;
+  (WriteC.m'.x.v -> 
+  RStore.m.x.v -> 
+  unlock -> 
+  SKIP)
+
+DoMStore :: (MID, LOC, VAL) -> Proc
+DoMStore(m,x,v) = 
+  lock -> 
+  let m' = mapLookup(LOC_MID_map,x) within
+  InvalidateAll(x) ;
+  (WriteM.m'.x.v -> 
+  MStore.m.x.v -> 
+  unlock -> 
+  SKIP)
+
+DoCrash :: (MID) -> Proc
+DoCrash(m) = 
+  lock ->  
+  CrashC(m) ; 
+  (if not(member(m,NVM)) then (CrashM(m)) else SKIP);
+  (Crash.m -> 
+  unlock -> 
+  SKIP)
+
+DoLoad :: (MID, LOC) -> Proc
+DoLoad(m,x) = 
+  lock ->  
+  [] v : diff(VAL,{BOT}) @
+  (([] m' : MID @ ReadC.m'.x.v -> WriteC.m.x.v -> SKIP) 
+  [] 
+  (NotInCache(x); let m' = mapLookup(LOC_MID_map,x) within ReadM.m'.x.v -> SKIP));
+  (Load.m.x.v -> 
+  unlock -> 
+  SKIP)
+
+PropagateCC :: (MID, LOC) -> Proc
+PropagateCC(m,x) = 
+  lock ->  
+  let m' = mapLookup(LOC_MID_map,x) within
+  [] v : diff(VAL,{BOT}) @ ReadC.m.x.v -> WriteC.m.x.BOT -> WriteC.m'.x.v ->
+  unlock -> 
+  SKIP
+
+PropagateCM :: (LOC) -> Proc
+PropagateCM(x) = 
+  lock ->  
+  let m = mapLookup(LOC_MID_map,x) within
+  [] v : diff(VAL,{BOT}) @ ReadC.m.x.v -> WriteM.m.x.v -> InvalidateAll(x) ;
+  (unlock -> 
+  SKIP)
+
+DoLFlush :: (MID, LOC) -> Proc
+DoLFlush(m,x) = 
+  lock ->  
+  ReadC.m.x.BOT ->
+  LFlush.m.x -> 
+  unlock -> 
+  SKIP
+
+DoRFlush :: (MID, LOC) -> Proc
+DoRFlush(m,x) = 
+  lock ->  
+  NotInCache(x) ;
+  (RFlush.m.x -> 
+  unlock -> 
+  SKIP)
+
+DoGPF :: (MID) -> Proc
+DoGPF(m) = 
+  lock ->  
+  NotthingInCache() ;
+  (GPF.m -> 
+  unlock -> 
+  SKIP)
+
+-- Client
+
+ClientMachine() = (
+   ([] m : MID @ [] v : diff(VAL,{BOT}) @ [] x : LOC @ DoLStore(m,x,v)) []
+ --  ([] m : MID @ [] v : diff(VAL,{BOT}) @ [] x : LOC @ DoRStore(m,x,v)) []
+   ([] m : MID @ [] v : diff(VAL,{BOT}) @ [] x : LOC @ DoMStore(m,x,v)) []
+   ([] m : MID @ DoCrash(m)) []
+   ([] m : MID @ [] x : LOC @ DoLoad(m,x)) []
+   ([] m : MID @ [] x : LOC @ PropagateCC(m,x)) []
+   ([] x : LOC @ PropagateCM(x)) []
+   ([] m : MID @ [] x : LOC @ DoLFlush(m,x)) []
+   ([] m : MID @ [] x : LOC @ DoRFlush(m,x)) []
+   ([] m : MID @ DoGPF(m)) 
+      );
+   ClientMachine()
+
+Client =   
+  ClientMachine()
+  [| {| lock, unlock |} |] 
+  Synchronizer() \ {| lock, unlock |}
+
+System = Client [| {| ReadC, WriteC, ReadM, WriteM |} |]  (Caches() [| { } |]  Mems())
+        \ {|ReadC, WriteC, ReadM, WriteM|}
+
+-- Second version
+
+DoLoad2 :: (MID, LOC) -> Proc
+DoLoad2(m,x) = 
+  lock ->  
+  [] v : diff(VAL,{BOT}) @
+  ((ReadC.m.x.v -> SKIP) 
+  [] 
+  (NotInCache(x); let m' = mapLookup(LOC_MID_map,x) within ReadM.m'.x.v -> SKIP));
+  (Load.m.x.v -> 
+  unlock -> 
+  SKIP)
+
+
+ClientMachine2() = (
+   ([] m : MID @ [] v : diff(VAL,{BOT}) @ [] x : LOC @ DoLStore(m,x,v)) []
+ --  ([] m : MID @ [] v : diff(VAL,{BOT}) @ [] x : LOC @ DoRStore(m,x,v)) []
+   ([] m : MID @ [] v : diff(VAL,{BOT}) @ [] x : LOC @ DoMStore(m,x,v)) []
+   ([] m : MID @ DoCrash(m)) []
+   ([] m : MID @ [] x : LOC @ DoLoad2(m,x)) []
+   ([] m : MID @ [] x : LOC @ PropagateCC(m,x)) []
+   ([] x : LOC @ PropagateCM(x)) []
+   ([] m : MID @ [] x : LOC @ DoLFlush(m,x)) []
+   ([] m : MID @ [] x : LOC @ DoRFlush(m,x)) []
+   ([] m : MID @ DoGPF(m)) 
+      );
+   ClientMachine2()
+
+Client2 =   
+  ClientMachine2()
+  [| {| lock, unlock |} |] 
+  Synchronizer() \ {| lock, unlock |}
+
+System2 = Client2 [| {| ReadC, WriteC, ReadM, WriteM |} |]  (Caches() [| { } |]  Mems()) 
+        \ {|ReadC, WriteC, ReadM, WriteM|}
+
+
+-- Third version
+
+DoCrash3 :: (MID) -> Proc
+DoCrash3(m) = 
+  lock ->  
+  CrashC(m) ; 
+  (if not(member(m,NVM)) then (CrashM(m)) else SKIP);
+  InvalidateAllMachineLocs(m);
+  (Crash.m -> 
+  unlock -> 
+  SKIP)
+
+ClientMachine3() = (
+   ([] m : MID @ [] v : diff(VAL,{BOT}) @ [] x : LOC @ DoLStore(m,x,v)) []
+--   ([] m : MID @ [] v : diff(VAL,{BOT}) @ [] x : LOC @ DoRStore(m,x,v)) []
+   ([] m : MID @ [] v : diff(VAL,{BOT}) @ [] x : LOC @ DoMStore(m,x,v)) []
+   ([] m : MID @ DoCrash3(m)) []
+   ([] m : MID @ [] x : LOC @ DoLoad(m,x)) []
+   ([] m : MID @ [] x : LOC @ PropagateCC(m,x)) []
+   ([] x : LOC @ PropagateCM(x)) []
+   ([] m : MID @ [] x : LOC @ DoLFlush(m,x)) []
+   ([] m : MID @ [] x : LOC @ DoRFlush(m,x)) []
+   ([] m : MID @ DoGPF(m)) 
+      );
+   ClientMachine3()
+
+Client3 =   
+  ClientMachine3()
+  [| {| lock, unlock |} |] 
+  Synchronizer() \ {| lock, unlock |}
+
+System3 = Client3 [| {| ReadC, WriteC, ReadM, WriteM |} |]  (Caches() [| { } |]  Mems()) 
+        \ {|ReadC, WriteC, ReadM, WriteM|}
+
+-- Refinement Check
+
+assert System [T= System2
+
+assert System2 [T= System
+
+assert System [T= System3
+
+assert System3 [T= System
+
+assert System2 [T= System3
+
+assert System3 [T= System2
+
+
+assert System :[has trace [T]]: <LStore.M1.X0.D1,Load.M0.X0.D1,Crash.M0,Load.M0.X0.D1,Crash.M0,Load.M1.X0.D0>
+assert System2 :[has trace [T]]: <LStore.M1.X0.D1,Load.M0.X0.D1,Crash.M0,Load.M0.X0.D1,Crash.M0,Load.M1.X0.D0>
+assert System :[has trace [T]]: <LStore.M0.X0.D1,Load.M1.X0.D1,Crash.M0,Load.M1.X0.D1,Crash.M0,Load.M0.X0.D0>
+assert System2 :[has trace [T]]: <LStore.M0.X0.D1,Load.M1.X0.D1,Crash.M0,Load.M1.X0.D1,Crash.M0,Load.M0.X0.D0>
+

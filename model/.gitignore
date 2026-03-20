@@ -1,0 +1,11 @@
+*.vo
+*.vok
+*.vos
+*.vio
+*.glob
+*.v.d
+*.aux
+_CoqProject
+Makefile.coq*
+.Makefile.coq.d
+.lia.cache
