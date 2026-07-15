@@ -136,7 +136,7 @@ Inductive step : Cache -> Mem -> Cache -> Mem -> Lab -> Prop :=
   (CACHE: c' = upd c i (fun x => None))
   (NVM: NVM_Tid i -> m' = m)
   (VM: ~ NVM_Tid i -> m' = upd m i (fun x => 0))
-  : step c m c m (Crash i)
+  : step c m c' m' (Crash i)
 | step_prop_cache_cache c m c' i x v k
   (NEQ : i <> k)
   (LOC : loc_of x = k)
